@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.jamesbrandon.StickyNotes</id>
+
+  <name>Sticky Notes</name>
+  <summary>Floating sticky notes with inline task checkboxes</summary>
+
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+
+  <developer id="io.github.jamesbrandon">
+    <name>jamesbrandon</name>
+  </developer>
+
+  <description>
+    <p>
+      Sticky Notes places lightweight, colorful notes on your desktop. Each note
+      is a free-form text area, and any line written in Markdown task syntax
+      renders as a live checkbox you can click to toggle.
+    </p>
+    <p>Features:</p>
+    <ul>
+      <li>Mix prose and checkable tasks freely within a single note</li>
+      <li>A progress counter shows completed tasks at a glance</li>
+      <li>Six sticky-note colors, cycled per note</li>
+      <li>Notes auto-save and restore their content, color, and size</li>
+      <li>Fully offline — no account, no network access</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">io.github.jamesbrandon.StickyNotes.desktop</launchable>
+
+  <url type="homepage">https://github.com/jamesbrandon/StickyNotes</url>
+  <url type="bugtracker">https://github.com/jamesbrandon/StickyNotes/issues</url>
+
+  <categories>
+    <category>Utility</category>
+  </categories>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="1.0.0" date="2026-09-02">
+      <description>
+        <p>Initial release.</p>
+      </description>
+    </release>
+  </releases>
+</component>

@@ -1,0 +1,481 @@
+#!/usr/bin/env python3
+"""
+sticky-notes — floating GTK4 sticky notes with inline checkable tasks.
+
+Each note is a free-form text area. Any line written in Markdown task syntax
+    - [ ] open task
+    - [x] done task
+renders with a live checkbox you can click to toggle. A note can freely mix
+prose and tasks; the header shows a progress counter (done/total) when tasks
+exist.
+
+Notes auto-save to ~/.local/share/sticky-notes/ as JSON, restoring their
+content, color, and on-screen position on next launch.
+
+Usage:
+    sticky-notes          # open all saved notes (or one fresh note)
+    sticky-notes --new    # open saved notes and spawn a new one
+"""
+import gi
+
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gtk, Gdk, GLib, Gio, Pango  # noqa: E402
+
+import json  # noqa: E402
+import re  # noqa: E402
+import sys  # noqa: E402
+import uuid  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+DATA_DIR = Path(GLib.get_user_data_dir()) / "sticky-notes"
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+ERROR_LOG = DATA_DIR / "error.log"
+
+
+def log_error(context: str, exc: BaseException) -> None:
+    """Append a timestamped traceback to the error log. Never raises."""
+    import datetime
+    import traceback as _tb
+
+    try:
+        stamp = datetime.datetime.now().isoformat(timespec="seconds")
+        with ERROR_LOG.open("a") as f:
+            f.write(f"\n===== {stamp} — {context} =====\n")
+            f.write("".join(_tb.format_exception(type(exc), exc, exc.__traceback__)))
+    except Exception:
+        pass  # logging must never itself crash the app
+
+
+# Palette of sticky-note colors: (background, header, accent-for-checks)
+COLORS = [
+    ("#fff6a5", "#ffec5c", "#b59a00"),  # classic yellow
+    ("#c8f7c5", "#a8ee9f", "#2f7a2a"),  # green
+    ("#c5e6f7", "#9fd6ee", "#1f6a8a"),  # blue
+    ("#f7c5e6", "#ee9fd6", "#8a1f6a"),  # pink
+    ("#f7d9c5", "#eeb89f", "#8a4a1f"),  # orange
+    ("#e0d5f7", "#c5b0ee", "#5a2f8a"),  # purple
+]
+
+TASK_RE = re.compile(r"^(\s*)- \[( |x|X)\]\s?(.*)$")
+
+
+def note_path(note_id: str) -> Path:
+    return DATA_DIR / f"{note_id}.json"
+
+
+def load_notes() -> list[dict]:
+    notes = []
+    for f in sorted(DATA_DIR.glob("*.json")):
+        try:
+            notes.append(json.loads(f.read_text()))
+        except (json.JSONDecodeError, OSError):
+            pass  # skip corrupt files rather than crash
+    return notes
+
+
+def save_note(data: dict) -> None:
+    try:
+        note_path(data["id"]).write_text(json.dumps(data, indent=2))
+    except OSError:
+        pass
+
+
+def delete_note_file(note_id: str) -> None:
+    try:
+        note_path(note_id).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def count_tasks(text: str) -> tuple[int, int]:
+    """Return (done, total) task counts for the given note text."""
+    done = total = 0
+    for line in text.splitlines():
+        m = TASK_RE.match(line)
+        if m:
+            total += 1
+            if m.group(2).lower() == "x":
+                done += 1
+    return done, total
+
+
+def toggle_task_line(line: str) -> str:
+    """Flip a task line between open and done. Returns line unchanged if not a task."""
+    m = TASK_RE.match(line)
+    if not m:
+        return line
+    indent, state, body = m.group(1), m.group(2), m.group(3)
+    new_state = " " if state.lower() == "x" else "x"
+    return f"{indent}- [{new_state}] {body}"
+
+
+def enter_action(line_text: str):
+    """Decide what pressing Enter on `line_text` should do.
+
+    Returns one of:
+      ("default", None)         -> not a task line; insert a normal newline
+      ("exit", "")              -> empty task line; clear it to exit the list
+      ("continue", "<prefix>")  -> task with content; insert newline + prefix
+    """
+    m = TASK_RE.match(line_text)
+    if not m:
+        return ("default", None)
+    indent, _state, body = m.group(1), m.group(2), m.group(3)
+    if body.strip() == "":
+        return ("exit", "")
+    return ("continue", f"\n{indent}- [ ] ")
+
+
+class StickyNote(Gtk.ApplicationWindow):
+    """A single floating sticky-note window."""
+
+    def __init__(self, app, data: dict):
+        super().__init__(application=app)
+        self.app = app
+        self.data = data
+        self.color_index = data.get("color", 0) % len(COLORS)
+        self._save_pending = False
+
+        self.set_default_size(data.get("w", 260), data.get("h", 300))
+        self.set_decorated(False)  # borderless sticky look
+        self.set_resizable(True)
+        self.add_css_class("sticky-note")  # scope our CSS to note windows only
+        # Unique per-note class so each note keeps its own color independently
+        # and its provider can be swapped without affecting other notes.
+        self._css_class = "note-" + "".join(
+            c if c.isalnum() else "-" for c in str(data.get("id", "x"))
+        )
+        self.add_css_class(self._css_class)
+        self._css_provider = None
+
+        self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.set_child(self.root)
+
+        self._build_header()
+        self._build_body()
+        self.apply_color()
+
+        # Load content into the buffer
+        # Tag used to strike through completed task lines.
+        self.done_tag = self.buffer.create_tag(
+            "done", strikethrough=True, foreground="#888888"
+        )
+        self.buffer.set_text(self.data.get("text", ""))
+        self.buffer.connect("changed", self.on_changed)
+        self.refresh_progress()
+        self.restyle_tasks()
+
+    def _build_header(self):
+        self.header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        self.header.add_css_class("note-header")
+        self.header.set_size_request(-1, 28)
+
+        # "+" new note
+        btn_new = Gtk.Button(label="+")
+        btn_new.add_css_class("note-btn")
+        btn_new.set_tooltip_text("New note")
+        btn_new.connect("clicked", lambda *_: self.app.spawn_note())
+        self.header.append(btn_new)
+
+        # color cycle
+        btn_color = Gtk.Button(label="\u25cf")  # filled circle
+        btn_color.add_css_class("note-btn")
+        btn_color.set_tooltip_text("Change color")
+        btn_color.connect("clicked", self.on_cycle_color)
+        self.header.append(btn_color)
+
+        # progress label (expands to fill, centered) — also the drag handle.
+        self.progress = Gtk.Label(label="")
+        self.progress.add_css_class("note-progress")
+        self.progress.set_hexpand(True)
+        self.header.append(self.progress)
+
+        # close/delete
+        btn_close = Gtk.Button(label="\u00d7")  # ×
+        btn_close.add_css_class("note-btn")
+        btn_close.set_tooltip_text("Delete note")
+        btn_close.connect("clicked", self.on_delete)
+        self.header.append(btn_close)
+
+        # Drag the window using the empty middle area (the progress label),
+        # NOT the whole header — otherwise the gesture steals button clicks.
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", self._on_drag_begin)
+        self.progress.add_controller(drag)
+
+        self.root.append(self.header)
+
+    def _on_drag_begin(self, gesture, start_x, start_y):
+        # On Wayland, ask the compositor to move the window.
+        surface = self.get_surface()
+        if hasattr(surface, "begin_move"):
+            seat = self.get_display().get_default_seat()
+            device = seat.get_pointer()
+            surface.begin_move(device, 1, start_x, start_y, Gdk.CURRENT_TIME)
+
+    def _build_body(self):
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_vexpand(True)
+        scroller.set_hexpand(True)
+        scroller.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+
+        self.textview = Gtk.TextView()
+        self.textview.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.textview.add_css_class("note-text")
+        self.textview.set_left_margin(10)
+        self.textview.set_right_margin(10)
+        self.textview.set_top_margin(6)
+        self.textview.set_bottom_margin(10)
+        self.buffer = self.textview.get_buffer()
+
+        # Click detection for toggling checkboxes
+        click = Gtk.GestureClick()
+        click.connect("released", self.on_textview_click)
+        self.textview.add_controller(click)
+
+        # Key handling for smart task-list continuation on Enter.
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.on_key_pressed)
+        self.textview.add_controller(keys)
+
+        scroller.set_child(self.textview)
+        self.root.append(scroller)
+
+    def on_key_pressed(self, controller, keyval, keycode, state):
+        """Smart list continuation:
+        - Enter on a task line with content -> start a new '- [ ] ' task.
+        - Enter on an empty task line       -> remove the prefix (exit the list).
+        Returns True to consume the event, False to let GTK handle it normally.
+        """
+        if keyval not in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            return False
+        # Ignore modified Enter (e.g. Shift/Ctrl+Enter) — let GTK handle it.
+        mods = state & (
+            Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK
+        )
+        if mods:
+            return False
+
+        insert = self.buffer.get_iter_at_mark(self.buffer.get_insert())
+        line_no = insert.get_line()
+        ls = self.buffer.get_iter_at_line(line_no)[1]
+        le = ls.copy()
+        if not le.ends_line():
+            le.forward_to_line_end()
+        line_text = self.buffer.get_text(ls, le, False)
+
+        action, payload = enter_action(line_text)
+        if action == "default":
+            return False  # not a task line: normal Enter
+        if action == "exit":
+            # Empty task line -> exit the list: clear the whole line.
+            self.buffer.delete(ls, le)
+            return True
+        # action == "continue": insert newline + fresh task prefix.
+        self.buffer.insert(insert, payload)
+        return True
+
+    def on_textview_click(self, gesture, n_press, x, y):
+        """If the user clicks on a task line's checkbox region, toggle it."""
+        bx, by = self.textview.window_to_buffer_coords(
+            Gtk.TextWindowType.WIDGET, int(x), int(y)
+        )
+        over, it = self.textview.get_iter_at_location(bx, by)
+        if not over:
+            return
+        line_no = it.get_line()
+        start = self.buffer.get_iter_at_line(line_no)[1]
+        end = start.copy()
+        if not end.ends_line():
+            end.forward_to_line_end()
+        line_text = self.buffer.get_text(start, end, False)
+
+        m = TASK_RE.match(line_text)
+        if not m:
+            return
+        # Only toggle when the click lands near the checkbox (first ~5 chars).
+        click_iter_ok = it.get_line_offset() <= len(m.group(1)) + 5
+        if not click_iter_ok:
+            return
+        new_line = toggle_task_line(line_text)
+        self.buffer.delete(start, end)
+        self.buffer.insert(self.buffer.get_iter_at_line(line_no)[1], new_line)
+        self.refresh_progress()
+        self.restyle_tasks()
+
+    def on_changed(self, *_):
+        self.refresh_progress()
+        self.restyle_tasks()
+        # Debounce saves so we don't write on every keystroke.
+        if not self._save_pending:
+            self._save_pending = True
+            GLib.timeout_add(600, self._flush_save)
+
+    def _flush_save(self):
+        self._save_pending = False
+        self.persist()
+        return GLib.SOURCE_REMOVE
+
+    def restyle_tasks(self):
+        """Apply strikethrough to completed (- [x]) task lines."""
+        start, end = self.buffer.get_bounds()
+        self.buffer.remove_tag(self.done_tag, start, end)
+        text = self.buffer.get_text(start, end, False)
+        for i, line in enumerate(text.splitlines()):
+            m = TASK_RE.match(line)
+            if m and m.group(2).lower() == "x":
+                ls = self.buffer.get_iter_at_line(i)[1]
+                le = ls.copy()
+                if not le.ends_line():
+                    le.forward_to_line_end()
+                self.buffer.apply_tag(self.done_tag, ls, le)
+
+    def refresh_progress(self):
+        start, end = self.buffer.get_bounds()
+        text = self.buffer.get_text(start, end, False)
+        done, total = count_tasks(text)
+        self.progress.set_text(f"{done}/{total} done" if total else "")
+
+    def current_text(self) -> str:
+        start, end = self.buffer.get_bounds()
+        return self.buffer.get_text(start, end, False)
+
+    def persist(self):
+        w = self.get_width() or self.data.get("w", 260)
+        h = self.get_height() or self.data.get("h", 300)
+        self.data.update(
+            {"text": self.current_text(), "color": self.color_index, "w": w, "h": h}
+        )
+        save_note(self.data)
+
+    def on_cycle_color(self, *_):
+        self.color_index = (self.color_index + 1) % len(COLORS)
+        self.apply_color()
+        self.persist()
+
+    def apply_color(self):
+        bg, header, accent = COLORS[self.color_index]
+        # Scope to this note's unique class so each note keeps its own color
+        # and nothing leaks into dialogs (delete confirmation stays readable).
+        sel = f"window.sticky-note.{self._css_class}"
+        css = f"""
+        {sel} {{ background: {bg}; }}
+        {sel} .note-header {{ background: {header}; padding: 2px 4px; }}
+        {sel} .note-progress {{ color: {accent}; font-size: 11px; font-weight: bold; }}
+        {sel} .note-btn {{
+            background: transparent; border: none; padding: 0 6px;
+            font-weight: bold; color: {accent}; min-height: 20px;
+        }}
+        {sel} .note-btn:hover {{ background: alpha({accent}, 0.15); border-radius: 4px; }}
+        {sel} .note-text {{ background: {bg}; color: #333; font-size: 13px; }}
+        {sel} .note-text text {{ background: {bg}; color: #333; }}
+        """
+        display = self.get_display()
+        # Remove the previous provider for this note before adding the new one,
+        # so color cycling doesn't stack providers on the display.
+        if self._css_provider is not None:
+            Gtk.StyleContext.remove_provider_for_display(display, self._css_provider)
+        provider = Gtk.CssProvider()
+        provider.load_from_data(css.encode())
+        Gtk.StyleContext.add_provider_for_display(
+            display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        self._css_provider = provider
+
+    def on_delete(self, *_):
+        dialog = Gtk.AlertDialog()
+        dialog.set_message("Delete this note?")
+        dialog.set_detail("This cannot be undone.")
+        dialog.set_buttons(["Cancel", "Delete"])
+        dialog.set_default_button(0)
+        dialog.set_cancel_button(0)
+        dialog.choose(self, None, self._on_delete_response)
+
+    def _on_delete_response(self, dialog, result):
+        try:
+            choice = dialog.choose_finish(result)
+        except GLib.Error:
+            return
+        if choice == 1:  # Delete
+            delete_note_file(self.data["id"])
+            self.app.notes.discard(self)
+            self.close()
+
+
+class StickyApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(
+            application_id="io.github.jamesbrandon.StickyNotes",
+            flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
+        )
+        self.notes = set()
+
+    def do_command_line(self, command_line):
+        # Read the raw forwarded argv rather than the parsed option dict.
+        # The option dict is populated in the *remote* process and is not
+        # reliably forwarded to the primary instance; the argument vector is.
+        args = command_line.get_arguments()
+        want_new = any(a in ("--new", "-n") for a in args[1:])
+        self.activate()
+        if want_new:
+            self.spawn_note()
+        command_line.set_exit_status(0)
+        return 0
+
+    def do_activate(self):
+        if self.notes:
+            # Already running: just present existing notes.
+            for n in self.notes:
+                n.present()
+            return
+        saved = load_notes()
+        if saved:
+            for data in saved:
+                self._open_note(data)
+        else:
+            self.spawn_note()  # first run: give the user a blank note
+
+    def _open_note(self, data: dict):
+        # Guard construction so one malformed note can't crash the whole app.
+        try:
+            note = StickyNote(self, data)
+        except Exception as exc:
+            log_error(f"failed to open note {data.get('id', '?')}", exc)
+            return None
+        self.notes.add(note)
+        note.present()
+        return note
+
+    def spawn_note(self):
+        data = {
+            "id": uuid.uuid4().hex[:12],
+            "text": "New note\n- [ ] first task\n",
+            "color": len(self.notes) % len(COLORS),
+            "w": 260,
+            "h": 300,
+        }
+        save_note(data)
+        return self._open_note(data)
+
+
+def _excepthook(exc_type, exc_value, exc_tb):
+    """Log any uncaught exception before the default handler runs."""
+    if issubclass(exc_type, KeyboardInterrupt):
+        sys.__excepthook__(exc_type, exc_value, exc_tb)
+        return
+    log_error("uncaught exception", exc_value)
+    sys.__excepthook__(exc_type, exc_value, exc_tb)
+
+
+def main():
+    sys.excepthook = _excepthook
+    try:
+        app = StickyApp()
+        return app.run(sys.argv)
+    except Exception as exc:
+        log_error("fatal error in main()", exc)
+        raise
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,14 @@
+[Desktop Entry]
+Name=Sticky Notes
+Comment=Floating sticky notes with inline task checkboxes
+Exec=sticky-notes
+Icon=io.github.jamesbrandon.StickyNotes
+Terminal=false
+Type=Application
+Categories=Utility;GTK;
+StartupNotify=true
+Actions=new;
+
+[Desktop Action new]
+Name=New Note
+Exec=sticky-notes --new
