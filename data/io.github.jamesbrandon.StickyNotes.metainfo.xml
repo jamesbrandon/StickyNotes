@@ -33,6 +33,17 @@
   <url type="homepage">https://github.com/jamesbrandon/StickyNotes</url>
   <url type="bugtracker">https://github.com/jamesbrandon/StickyNotes/issues</url>
 
+  <screenshots>
+    <screenshot type="default">
+      <caption>Colorful sticky notes with checkable tasks on the desktop</caption>
+      <image>https://raw.githubusercontent.com/jamesbrandon/StickyNotes/main/data/screenshots/notes-desktop.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>A single note showing task progress and completed items</caption>
+      <image>https://raw.githubusercontent.com/jamesbrandon/StickyNotes/main/data/screenshots/note-detail.png</image>
+    </screenshot>
+  </screenshots>
+
   <categories>
     <category>Utility</category>
   </categories>
